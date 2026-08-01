@@ -1,7 +1,7 @@
 {
   "name": "gantt",
   "private": true,
-  "version": "1.1.0",
+  "version": "1.2.2",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -13,6 +13,6 @@
     "vite": "^7.1.7"
   },
   "dependencies": {
-    "@visuallyjs/browser-ui": "^1.1.0"
+    "@visuallyjs/browser-ui": "^1.2.2"
   }
 }
