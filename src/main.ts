@@ -1,266 +1,107 @@
-import './style.css'
-import {
-    registerParser, registerExporter,
-    registerDecorator,
-    newInstance,
-    APPEND_TO_CURRENT, EVENT_NODE_REMOVED,
-    EVENT_NODE_UPDATED, VERTEX_UPDATE_REASON_MOVED, RandomColorGenerator,
-    createSurface,
-    ControlsComponent
-} from "@visuallyjs/browser-ui"
-import type {
-    Node,
-    NodeRemovedParams,
-    VertexUpdatedParams,
-    BrowserElement
-} from "@visuallyjs/browser-ui"
-
-import {GanttParser} from "./parser"
-import {
-    BAR_HEIGHT,
-    GANTT,
-    ONE_DAY_IN_MILLISECONDS,
-    ROW_HEIGHT,
-    STEP_WIDTH,
-    TYPE_TASK,
-    TYPE_TASK_GROUP,
-    TYPE_MILESTONE
-} from "./constants"
-import {GanttExporter} from "./exporter"
-import {GanttDecorator} from "./decorator"
-
-import {millisecondsToDays, pixelsToMilliseconds, today} from "./util"
-import {subtaskDataset} from "./data-generator"
-import {generateView} from "./view"
-import { createRenderOptions } from "./render-options"
-import modelOptions from "./model-options.ts";
-import type {Gantt, InternalTask, ParsedTask, TaskEntry} from "./defs"
-import {GanttInspector} from "./inspector";
-
-registerParser(GANTT, GanttParser)
-registerExporter(GANTT, GanttExporter)
-registerDecorator(GANTT, GanttDecorator)
-
-const model = newInstance(modelOptions)
-const colorGenerator = new RandomColorGenerator()
-const minValue = { current: today() }
-const maxValue = { current: -today() }
-const entries: Array<TaskEntry> = []
-const entryMap: Map<string, TaskEntry> = new Map()
-
-function exportToConsole() {
-    console.log(JSON.stringify(model.exportData({type:GANTT, parameters:{gantt}}), null, 2))
+import '@visuallyjs/browser-ui/css/visuallyjs.css';
+import './gantt.css';
+import { newInstance, registerParser, registerExporter, PlainArrowOverlay } from '@visuallyjs/browser-ui';
+import { Gantt } from './gantt/gantt';
+import { GanttParser } from './gantt/parser';
+import { GanttExporter } from './gantt/exporter';
+import { GANTT, BAR_HEIGHT, STEP_WIDTH, TYPE_TASK, TYPE_TASK_GROUP, TYPE_MILESTONE } from './gantt/constants';
+import { createRenderOptions } from './gantt/render-options';
+import modelOptions from './gantt/model-options';
+import { subtaskDataset } from './gantt/data-generator';
+const root = document.body;
+root.innerHTML = '<div class="vjs-gantt-main" style="height:100vh"><div id="controls" class="vjs-gantt-controls"></div><div class="vjs-gantt-body"><div class="vjs-gantt-task-labels-container"><div id="labels" class="vjs-gantt-task-labels"></div></div><div class="vjs-gantt-body-content"><div class="vjs-gantt-timeline-container"><div id="headers" class="vjs-gantt-timeline"></div></div><div id="canvas" class="vjs-gantt-canvas" style="position:relative;min-height:500px"></div></div></div></div>';
+registerParser(GANTT, GanttParser);
+registerExporter(GANTT, GanttExporter);
+const model = newInstance(modelOptions);
+let surface: ReturnType<typeof model.render>;
+const gantt = new Gantt({ labels: null }, model, () => surface);
+const nodeTemplate = (type: string) => type === TYPE_TASK ? `<div class="vjs-gantt-task" data-vjs-target="true" style="width:{{size}}px;height:${BAR_HEIGHT}px;background-color:{{color}}" data-vjs-y-resize="false"><div class="vjs-gantt-progress-value">{{progress}}</div><div class="vjs-gantt-progress-gauge" style="width:{{progress}}%"></div><div class="vjs-gantt-connect" data-vjs-source="true">+</div></div>` : type === TYPE_TASK_GROUP ? `<div class="vjs-gantt-task-group" data-vjs-target="true" style="width:{{size}}px;height:${BAR_HEIGHT}px;background-color:{{color}}" data-vjs-resizable="false" data-vjs-not-draggable="true"></div>` : `<div class="vjs-gantt-milestone" data-vjs-target="true" style="width:${BAR_HEIGHT}px;height:${BAR_HEIGHT}px" data-vjs-y-resize="false" data-vjs-x-resize="false"><div class="vjs-gantt-milestone-body" style="background-color:{{color}}"></div><div class="vjs-gantt-connect" data-vjs-source="true">+</div></div>`;
+const view = { nodes: Object.fromEntries([TYPE_TASK, TYPE_TASK_GROUP, TYPE_MILESTONE].map(type => [type, { template: nodeTemplate(type), events: { tap: p => model.setSelection(p.obj) } }])), edges: { default: { overlays: [{ type: PlainArrowOverlay.type, options: { location: 1, width: 8, length: 8 } }], events: { tap: p => gantt.maybeDeleteDependency(p.obj) } } } };
+surface = model.render(document.querySelector<HTMLElement>('#canvas')!, { ...createRenderOptions(gantt), view } as any);
+for (const [title, action] of [
+    ['New Task', () => gantt.addNewTask()], ['New Task Group', () => gantt.addNewTaskGroup()], ['New Milestone', () => gantt.addNewMilestone()], ['Export to Console', () => gantt.exportToConsole()], ['Undo', () => model.undo()], ['Redo', () => model.redo()], ['Zoom In', () => gantt.zoomIn()], ['Zoom Out', () => gantt.zoomOut()]
+] as const) {
+    const button = document.createElement('button');
+    button.textContent = title;
+    button.title = title;
+    button.addEventListener('click', action);
+    document.querySelector('#controls')!.append(button);
 }
-
-function _taskMoved(p:VertexUpdatedParams) {
-    const startMillis = minValue.current + pixelsToMilliseconds(p.vertex.data['left'])
-    const endMillis = startMillis + pixelsToMilliseconds(p.vertex.data['size'])
-    const dayRange = millisecondsToDays(endMillis - startMillis)
-
-    minValue.current = Math.min(startMillis, minValue.current)
-    maxValue.current = Math.max(endMillis, maxValue.current)
-
-    model.updateNode(p.vertex, {
-        start:startMillis,
-        end:endMillis,
-        dayRange
-    })
-    _recalc(p.vertex)
-    surface.relayout()
-}
-
-function _recalculateTaskDuration(taskGroupId:string) {
-    const entry = entryMap.get(taskGroupId)!,
-        node = entry.node,
-        subtasks = entry.subtasks
-
-    let start = node.data['type'] === TYPE_TASK_GROUP ? Infinity : node.data['start']
-    let end = node.data['type'] === TYPE_TASK_GROUP ? -Infinity : node.data['end']
-
-    if (subtasks && subtasks.length > 0) {
-        subtasks.forEach(st => {
-            const std = _recalculateTaskDuration(st.id)
-            start = Math.min(start, std.start)
-            end = Math.max(end, std.end)
-        })
+const stripes = document.createElement('div');
+stripes.className = 'vjs-gantt-day-stripes';
+const now = document.createElement('div');
+now.className = 'vjs-gantt-right-now';
+surface.fixElement(stripes, { x: 0, y: 0 }, { top: true }, 'days', false);
+surface.fixElement(now, { x: 0, y: 0 }, { top: true }, 'now', false);
+function paint() {
+    const zoom = gantt.getZoom();
+    const labels = document.querySelector<HTMLElement>('#labels')!, headers = document.querySelector<HTMLElement>('#headers')!;
+    labels.replaceChildren();
+    headers.replaceChildren();
+    const spacer = document.createElement('div');
+    spacer.style.cssText = `height:${gantt.headerSize}px;background:white;position:sticky;top:0`;
+    labels.append(spacer);
+    for (const entry of gantt.labels) {
+        const row = document.createElement('div');
+        row.className = 'vjs-gantt-task-label';
+        row.dataset.vjsType = entry.type;
+        row.style.height = gantt.rowHeight * zoom + 'px';
+        row.style.marginLeft = entry.indent + 'rem';
+        if (entry.type === TYPE_TASK_GROUP) {
+            const toggle = document.createElement('button');
+            toggle.className = 'vjs-gantt-task-group-toggle';
+            toggle.textContent = entry.collapsed ? '+' : '−';
+            toggle.onclick = () => gantt.toggleCollapse(entry.id);
+            row.append(toggle);
+        }
+        row.append(document.createTextNode(entry.name));
+        const actions = document.createElement('div');
+        actions.className = 'vjs-gantt-task-label-controls';
+        for (const [clazz, title, action] of [['edit', 'Edit', () => gantt.editTask(entry.id)], ['delete', '×', () => gantt.removeTask(entry.id)]] as const) {
+            const button = document.createElement('button');
+            button.className = 'vjs-gantt-task-label-' + clazz;
+            button.textContent = title;
+            button.onclick = action;
+            actions.append(button);
+        }
+        row.append(actions);
+        labels.append(row);
     }
-    return {start, end}
-}
-
-function _recalc(vertex:Node) {
-    let taskGroupId = vertex.data['parent']
-    while (taskGroupId != null) {
-        const {start, end} = _recalculateTaskDuration(taskGroupId)
-        const dayRange = Math.floor((end - start) / ONE_DAY_IN_MILLISECONDS)
-        model.updateNode(taskGroupId, {
-            start,
-            end,
-            dayRange,
-            left:((start - minValue.current) / ONE_DAY_IN_MILLISECONDS) * STEP_WIDTH,
-            size:dayRange * STEP_WIDTH
-        })
-
-        const taskGroup = model.getNode(taskGroupId)!
-        taskGroupId = taskGroup.data['parent']
-    }
-    _computeExtents()
-}
-
-function _computeExtents() {
-    let _min = minValue.current, _max = maxValue.current
-    const _one = function(entry:TaskEntry) {
-        _min = Math.min(_min, entry.node.data['start'])
-        _max = Math.max(_max, entry.node.data['end'])
-        entry.subtasks.forEach(_one)
-    }
-    entries.forEach(_one)
-    minValue.current = _min
-    maxValue.current = _max
-}
-
-function _nodeRemoved(n:Node) {
-    const entry = entryMap.get(n.id)
-    if(entry != null) {
-        if (entry.node.data['parent'] != null) {
-            const parentEntry = entryMap.get(entry.node.data['parent'])
-            if (parentEntry) {
-                parentEntry.subtasks = parentEntry.subtasks.filter(st => st.id !== n.id)
+    headers.style.width = gantt.dayRange * STEP_WIDTH + 'px';
+    for (const header of gantt.headers) {
+        const row = document.createElement('div');
+        row.className = 'vjs-gantt-timeline-row vjs-gantt-timeline-' + header.id;
+        for (const value of header.values) {
+            const cell = document.createElement('div');
+            cell.className = 'vjs-gantt-timeline-entry';
+            cell.style.flexBasis = value.size * zoom + 'px';
+            cell.style.height = gantt.rowHeight + 'px';
+            if (value.type === 'day') {
+                const day = document.createElement('span');
+                day.textContent = (value as any).day;
+                cell.append(day);
+                const name = document.createElement('span');
+                name.className = 'vjs-gantt-day-name';
+                name.textContent = value.label;
+                cell.append(name);
             }
+            else
+                cell.textContent = value.label;
+            row.append(cell);
         }
-        const idx = entries.findIndex(e => e.id === n.id)
-        if (idx !== -1) entries.splice(idx, 1)
-        entryMap.delete(n.id)
+        headers.append(row);
     }
-}
-
-function addTask(data:ParsedTask) {
-    if (data.parent != null && entryMap.get(data.parent) == null) {
-        throw `Cannot add subtask ${data.name} to parent ${data.parent}; parent does not exist`
+    stripes.replaceChildren();
+    for (const day of gantt.days) {
+        const stripe = document.createElement('div');
+        stripe.className = day.clazz;
+        stripe.style.flexBasis = day.size + 'px';
+        stripe.style.height = day.height + 'px';
+        stripes.append(stripe);
     }
-
-    const dayRange = Math.floor((data.end - data.start) / ONE_DAY_IN_MILLISECONDS)
-    const t:InternalTask = Object.assign(data as any, {
-        dayRange,
-        left:((data.start - minValue.current) / ONE_DAY_IN_MILLISECONDS) * STEP_WIDTH,
-        size:dayRange * STEP_WIDTH
-    })
-
-    const vertex = model.addNode(t)
-    const newEntry:TaskEntry = {node:vertex, subtasks:[], id:vertex.id}
-    entryMap.set(vertex.id, newEntry)
-    if (vertex.data['parent'] != null) {
-        entryMap.get(vertex.data['parent'])!.subtasks.push(newEntry)
-    } else {
-        entries.push(newEntry)
-    }
+    now.style.left = gantt.rightNow + 'px';
+    now.style.height = model.getNodes().length * gantt.rowHeight + 'px';
 }
-
-function removeTask(taskId:string, noNeedToConfirm?:boolean) {
-    const entry = entryMap.get(taskId)
-    if(entry != null) {
-        const confirmationMessage = entry.node.type === TYPE_TASK ?
-            `Delete task ${entry.node.data['name']} ?` :
-            entry.node.type === TYPE_TASK_GROUP ?
-                `Delete task group ${entry.node.data['name']} ? Group and all subtasks will be deleted!` :
-                `Delete milestone ${entry.node.data['name']} ?`
-
-        if (noNeedToConfirm || confirm(confirmationMessage)) {
-            const tasks:Array<Node> = [], groups:Array<Node> = []
-            const _one = (entry:TaskEntry) => {
-                if (entry.node.type === TYPE_TASK || entry.node.type === TYPE_MILESTONE) {
-                    tasks.unshift(entry.node)
-                } else {
-                    groups.unshift(entry.node)
-                }
-                entry.subtasks.forEach(st => _one(st))
-            }
-            _one(entry)
-            model.transaction(() => {
-                tasks.forEach(t => model.removeNode(t))
-                groups.forEach(t => model.removeNode(t))
-            })
-            _relayoutTasks()
-        }
-    }
-}
-
-function _relayoutTasks() {
-    let y = 0
-    model.transaction(() => {
-        const _one = (entry: TaskEntry) => {
-            model.updateNode(entry.id, {
-                top: y + ((gantt.rowHeight - gantt.barHeight) / 2)
-            })
-            y += gantt.rowHeight
-            entry.subtasks.forEach(_one)
-        }
-        entries.forEach(_one)
-    }, APPEND_TO_CURRENT)
-    surface.relayout()
-}
-
-const gantt:Gantt = {
-    assignColor:() => colorGenerator.generate(),
-    barHeight: BAR_HEIGHT,
-    minValue,
-    maxValue,
-    rowHeight: ROW_HEIGHT,
-    addTask,
-    entries: entries,
-    entryMap: entryMap,
-    showDays: true,
-    showWeekOfYear: true,
-    showMonthNames: true,
-    showQuarter: true,
-    showDayName: true,
-    showDayNumber: true,
-    dayNameFormat: "short",
-    exportToConsole,
-    model: model,
-    relayoutTasks:_relayoutTasks
-}
-
-const viewOptions = generateView(removeTask)
-const renderOptions = createRenderOptions(gantt, minValue, _recalc)
-
-const surface = createSurface(document.querySelector<HTMLDivElement>('.vjs-gantt-canvas')!, {
-    model,
-    view: viewOptions,
-    render: renderOptions
-})
-
-model.bind<NodeRemovedParams>(EVENT_NODE_REMOVED, (p) => {
-    _nodeRemoved(p.node)
-})
-
-model.bind<VertexUpdatedParams>(EVENT_NODE_UPDATED, (p) => {
-    if(p.reason === VERTEX_UPDATE_REASON_MOVED) {
-        _taskMoved(p)
-    }
-})
-
-// attach inspector
-new GanttInspector(surface, document.querySelector<HTMLDivElement>('.vjs-gantt-inspector')!)
-
-// add controls
-new ControlsComponent(document.querySelector<BrowserElement>(".vjs-gantt-controls")!, surface)
-
-function load(data:any) {
-    entries.length = 0
-    entryMap.clear()
-    minValue.current = today()
-    maxValue.current = today()
-
-    model.load({
-        data,
-        type: GANTT,
-        onload: () => {
-            _computeExtents()
-        },
-        parameters: {
-            gantt
-        }
-    })
-}
-
-load(subtaskDataset())
+gantt.bind('update', paint);
+surface.bind('zoom', paint);
+gantt.load(subtaskDataset());
